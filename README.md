@@ -1,3 +1,5 @@
+**简体中文** | [English](README.en.md)
+
 # dev-org：让 Claude、Codex、Gemini 组队开发的 Skill
 
 `dev-org` 把一个较大的开发需求交给**多模型编码团队**完成：当前会话当 Leader（项目负责人），调度 Claude Code、Codex、Antigravity（agy，承载 Gemini 和 Claude 模型）等 CLI 作为团队成员，按"需求 → 调研与方案 → 分组开发 → 集成验收"四个阶段推进。
@@ -73,7 +75,8 @@
 
 ```text
 dev-org-skill/                    # 源目录名任意；安装后统一为 dev-org/
-├── README.md                     # 本说明（给人看）
+├── README.md                     # 本说明（中文）
+├── README.en.md                  # 英文版说明（仓库展示用，不会被安装）
 ├── SKILL.md                      # Skill 总入口（name: dev-org）：四层组织架构 + 四阶段流程 + 规则与自检
 ├── scripts/
 │   ├── discover_models.py        # 盘点本机模型并冒烟测试（三家可用时不调用兜底厂家）
