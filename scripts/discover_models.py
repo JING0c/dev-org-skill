@@ -200,30 +200,8 @@ def inspect_agy() -> Dict[str, Any]:
     return info
 
 
-def inspect_codex() -> Dict[str, Any]:
-    binary = find_codex_bin()
-    info: Dict[str, Any] = {
-        "provider": "codex",
-        "binary": binary,
-        "installed": bool(binary),
-        "ready": False,
-        "status_label": "未安装",
-        "auth": "missing",
-        "models": [],
-        "configured_model": "",
-        "notes": "",
-    }
-    if not binary:
-        return info
-    _, ver, _ = run_cmd([binary, "--version"], timeout=8)
-    rc_login, login_out, login_err = run_cmd([binary, "login", "status"], timeout=10)
-    login_text = (login_out + " " + login_err).strip().lower()
-    official_logged = (
-        rc_login == 0
-        and "logged in" in login_text
-        and "not logged in" not in login_text
-    )
-
+def read_codex_config_and_models() -> Tuple[str, str, List[str]]:
+    """读取 ~/.codex/config.toml 的三方 provider、默认模型，以及 models_cache.json 中的模型列表。"""
     cfg_path = Path.home() / ".codex" / "config.toml"
     proxy_provider = ""
     configured_model = ""
@@ -254,6 +232,34 @@ def inspect_codex() -> Dict[str, Any]:
                         models.append(str(slug))
         except (OSError, json.JSONDecodeError):
             pass
+    return proxy_provider, configured_model, models
+
+
+def inspect_codex() -> Dict[str, Any]:
+    binary = find_codex_bin()
+    info: Dict[str, Any] = {
+        "provider": "codex",
+        "binary": binary,
+        "installed": bool(binary),
+        "ready": False,
+        "status_label": "未安装",
+        "auth": "missing",
+        "models": [],
+        "configured_model": "",
+        "notes": "",
+    }
+    if not binary:
+        return info
+    _, ver, _ = run_cmd([binary, "--version"], timeout=8)
+    rc_login, login_out, login_err = run_cmd([binary, "login", "status"], timeout=10)
+    login_text = (login_out + " " + login_err).strip().lower()
+    official_logged = (
+        rc_login == 0
+        and "logged in" in login_text
+        and "not logged in" not in login_text
+    )
+
+    proxy_provider, configured_model, models = read_codex_config_and_models()
 
     if official_logged:
         info["ready"] = True
@@ -324,19 +330,44 @@ def _model_version_key(name: str) -> Tuple[Tuple[int, ...], str]:
     return tuple(int(n) for n in re.findall(r"\d+", name)), name
 
 
-def _codex_smoke_candidates(item: Dict[str, Any]) -> List[str]:
-    """按配置模型 → sol 系列（版本号数值降序）→ 其余缓存模型排序，避免写死单个模型导致误杀。"""
+# Codex 按任务难度分档：系列名关键字 → 档位。普通尽量用 sol，困难用 astra，简单用 terra 等低档系列。
+CODEX_DIFFICULTIES = ("easy", "normal", "hard")
+CODEX_TIER_SERIES: Dict[str, Tuple[str, ...]] = {
+    "hard": ("astra",),
+    "normal": ("sol",),
+    "easy": ("terra", "mini", "nano", "low"),
+}
+# 本档没有可用模型时的顺延顺序：普通优先升档保质量，简单优先用普通档，困难依次降档
+CODEX_TIER_FALLBACK: Dict[str, Tuple[str, ...]] = {
+    "hard": ("hard", "normal", "easy"),
+    "normal": ("normal", "hard", "easy"),
+    "easy": ("easy", "normal", "hard"),
+}
+
+
+def codex_model_tier(name: str) -> str:
+    """按模型名中的系列关键字归档；无法识别的系列返回 'other'。"""
+    parts = re.split(r"[^a-z0-9]+", name.lower())
+    for tier, series in CODEX_TIER_SERIES.items():
+        if any(s in parts for s in series):
+            return tier
+    return "other"
+
+
+def codex_tier_candidates(models: List[str], difficulty: str) -> List[str]:
+    """给定难度返回候选模型：按顺延档位逐档排列，档内版本号数值降序（新版本优先），未识别系列垫底。"""
+    if difficulty not in CODEX_DIFFICULTIES:
+        raise ValueError(f"unknown difficulty: {difficulty!r} (expected one of {CODEX_DIFFICULTIES})")
+    pool = list(dict.fromkeys(m for m in models if m))
     ordered: List[str] = []
+    for tier in CODEX_TIER_FALLBACK[difficulty] + ("other",):
+        ordered += sorted((m for m in pool if codex_model_tier(m) == tier), key=_model_version_key, reverse=True)
+    return ordered
+
+
+def _codex_pool(item: Dict[str, Any]) -> List[str]:
     cfg = str(item.get("configured_model") or "").strip()
-    if cfg:
-        ordered.append(cfg)
-    cached = list(item.get("models") or [])
-    sol_models = sorted([m for m in cached if "sol" in m.lower()], key=_model_version_key, reverse=True)
-    other_models = sorted([m for m in cached if "sol" not in m.lower()], key=_model_version_key, reverse=True)
-    for m in sol_models + other_models:
-        if m not in ordered:
-            ordered.append(m)
-    return ordered[:4]
+    return ([cfg] if cfg else []) + list(item.get("models") or [])
 
 
 def _agy_smoke_candidates(item: Dict[str, Any]) -> List[str]:
@@ -375,6 +406,48 @@ def run_smoke_tests(
         outer_timeout = smoke_timeout + 40
         primary_passed = False
 
+        def smoke_one(prov: str, model: str) -> Tuple[str, str]:
+            """跑一次只读冒烟，返回 (通过标签, 失败原因)，通过时失败原因为空。"""
+            cmd = [
+                sys.executable,
+                str(runner),
+                "--provider",
+                prov,
+                "--role",
+                "readonly",
+                "--model",
+                model,
+                "--cwd",
+                tmp,
+                "--prompt-file",
+                str(prompt_file),
+                "--log-dir",
+                tmp,
+                "--name",
+                f"smoke_{prov}",
+                "--timeout",
+                str(smoke_timeout),
+            ]
+            rc, out, err = run_cmd(cmd, timeout=outer_timeout)
+            if not out.strip():
+                return "", (err or f"exit {rc}").strip()
+            try:
+                data = json.loads(out)
+            except json.JSONDecodeError:
+                return "", (err or out).strip()
+            resp = str(data.get("response") or "").strip()
+            sid = str(data.get("session_id") or "").strip()
+            if rc == 0 and bool(data.get("ok")) and sid and _is_exact_ok(resp):
+                m_name = str(data.get("model") or model)
+                verified_tag = "" if data.get("model_verified") else ",未显式回传模型名"
+                return f"{m_name}{verified_tag}", ""
+            errs = list(data.get("errors") or [])
+            if not sid:
+                errs.append("missing session_id")
+            if not _is_exact_ok(resp):
+                errs.append(f"unexpected reply: {resp[:40]!r}")
+            return "", "; ".join(errs)
+
         # 先测常规档三家（Claude / Gemini(agy) / Codex）；仅三家全部不可用或显式 --include-fallback 时才冒烟兜底厂家
         for item in results:
             if not item["ready"]:
@@ -389,7 +462,7 @@ def run_smoke_tests(
             elif prov_label == "agy (google/claude)":
                 prov, candidates = "agy", _agy_smoke_candidates(item)
             elif prov_label == "codex":
-                prov, candidates = "codex", _codex_smoke_candidates(item)
+                prov, candidates = "codex", codex_tier_candidates(_codex_pool(item), "normal")
             elif prov_label == "deepseek (via claude -p)":
                 prov, candidates = "deepseek", [deepseek_model]
             else:
@@ -401,50 +474,18 @@ def run_smoke_tests(
                 item["status_label"] = "未验证"
                 continue
 
+            if prov == "codex":
+                _smoke_codex_tiers(item, smoke_one)
+                if item.get("ready"):
+                    primary_passed = True
+                continue
+
             passed_label = ""
             last_err = ""
             for model in candidates:
-                cmd = [
-                    sys.executable,
-                    str(runner),
-                    "--provider",
-                    prov,
-                    "--role",
-                    "readonly",
-                    "--model",
-                    model,
-                    "--cwd",
-                    tmp,
-                    "--prompt-file",
-                    str(prompt_file),
-                    "--log-dir",
-                    tmp,
-                    "--name",
-                    f"smoke_{prov}",
-                    "--timeout",
-                    str(smoke_timeout),
-                ]
-                rc, out, err = run_cmd(cmd, timeout=outer_timeout)
-                if out.strip():
-                    try:
-                        data = json.loads(out)
-                        resp = str(data.get("response") or "").strip()
-                        sid = str(data.get("session_id") or "").strip()
-                        if rc == 0 and bool(data.get("ok")) and sid and _is_exact_ok(resp):
-                            m_name = str(data.get("model") or model)
-                            verified_tag = "" if data.get("model_verified") else ",未显式回传模型名"
-                            passed_label = f"{m_name}{verified_tag}"
-                            break
-                        errs = list(data.get("errors") or [])
-                        if not sid:
-                            errs.append("missing session_id")
-                        if not _is_exact_ok(resp):
-                            errs.append(f"unexpected reply: {resp[:40]!r}")
-                        last_err = "; ".join(errs)
-                    except json.JSONDecodeError:
-                        last_err = (err or out).strip()
-                else:
-                    last_err = (err or f"exit {rc}").strip()
+                passed_label, last_err = smoke_one(prov, model)
+                if passed_label:
+                    break
 
             if passed_label:
                 item["smoke"] = f"PASS ({passed_label})"
@@ -455,6 +496,30 @@ def run_smoke_tests(
                 item["smoke"] = f"FAIL: {clean_err}"
                 item["ready"] = False
                 item["status_label"] = "未就绪"
+
+
+def _smoke_codex_tiers(item: Dict[str, Any], smoke_one: Any, per_tier_limit: int = 3) -> None:
+    """对 easy / normal / hard 各档分别冒烟，记录每档实测通过的模型到 item['tier_models']。"""
+    tried: Dict[str, Tuple[str, str]] = {}
+    tier_models: Dict[str, str] = {}
+    last_err = ""
+    pool = _codex_pool(item)
+    for difficulty in ("hard", "normal", "easy"):
+        for model in codex_tier_candidates(pool, difficulty)[:per_tier_limit]:
+            if model not in tried:
+                tried[model] = smoke_one("codex", model)
+            label, err = tried[model]
+            if label:
+                tier_models[difficulty] = model
+                break
+            last_err = err or last_err
+    item["tier_models"] = tier_models
+    if tier_models:
+        item["smoke"] = "PASS (" + ", ".join(f"{d}={tier_models[d]}" for d in CODEX_DIFFICULTIES if d in tier_models) + ")"
+    else:
+        item["smoke"] = f"FAIL: {' '.join(last_err.split())[:90]}"
+        item["ready"] = False
+        item["status_label"] = "未就绪"
 
 
 def _md_cell(text: str) -> str:

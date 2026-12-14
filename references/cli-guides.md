@@ -58,7 +58,7 @@
 ## 4. Codex CLI（`codex exec`，codex-cli 0.171 实测）
 
 - **查找命令**：不一定在 PATH 中；macOS 上 ChatGPT App 自带一份：`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`。先跑 `codex exec --help` 和 `codex exec resume --help` 确认参数。
-- **登录与模型（含三方代理实测）**：先查 `codex login status`；若返回 `Not logged in`，不要直接判不可用——检查 `~/.codex/config.toml` 是否配置了自定义 `model_provider`（如三方代理 `base_url` + `experimental_bearer_token`），并通过一次极简只读冒烟测试确认实际可用性。未登录且无三方配置时请用户自行 `codex login`，不替用户登录，不把 API key 写入命令/提示词/日志。可用模型名查 `~/.codex/models_cache.json`，每次显式 `-m <模型>`（若账号不支持某模型如 `sol`，会报 `not supported when using Codex with a ChatGPT account`，按优先级退回当前可用最强模型并在团队名单注明）。
+- **登录与模型（含三方代理实测）**：先查 `codex login status`；若返回 `Not logged in`，不要直接判不可用——检查 `~/.codex/config.toml` 是否配置了自定义 `model_provider`（如三方代理 `base_url` + `experimental_bearer_token`），并通过一次极简只读冒烟测试确认实际可用性。未登录且无三方配置时请用户自行 `codex login`，不替用户登录，不把 API key 写入命令/提示词/日志。可用模型名查 `~/.codex/models_cache.json`，每次显式 `-m <模型>`（若账号不支持某模型如 `sol`，会报 `not supported when using Codex with a ChatGPT account`，按优先级退回当前可用最强模型并在团队名单注明）。模型按系列分三档：`astra`=困难（hard）、`sol`=普通（normal）、`terra`/`mini`/`nano`/`low`=简单（easy），档内版本号数值降序（如 `gpt-6.3-astra` 先于 `gpt-6.2-astra`）。`discover_models.py --smoke` 逐档冒烟并在 JSON 的 `tier_models` 记下各档通过模型；`run_member.py --provider codex --model auto --difficulty <档>` 自动选型，无需改全局 `config.toml` 的默认模型。
 - **全局说明冲突与 Token 控制**：Codex 会自动加载仓库 `AGENTS.md`、全局 `~/.codex/AGENTS.md` 及已装 skill/插件（首轮输入可达约 18 万 token）。因此：
   1. 读得到这两份 `AGENTS.md` 时先看一遍，排查与本 skill 冲突的规则（如自动改进度台账）。
   2. 每次启动提示词写明：**本次任务规则优先**，不调用无关 skill/插件，不执行冲突规则（降级共用目录时写明不改 git 状态）。
