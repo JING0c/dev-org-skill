@@ -55,7 +55,7 @@ Leader 就是当前会话本身，不另选模型；下表只用于分配被调�
 
 | 档位 | 二级员工（写代码、测试审核） | 一级员工 / 评审员 |
 | --- | --- | --- |
-| 常规（`codex`、`claude`、`agy`、`gemini` 任意可用） | `codex` 的 `sol` 系列优先 → `codex` 盘点通过的最强模型 → `claude`、`agy`/`gemini` | `claude`、`agy`/`gemini`、`codex` |
+| 常规（`codex`、`claude`、`agy`、`gemini` 任意可用） | `codex` 按难度自动选型（普通 `sol` / 困难 `astra` / 简单 `terra` 等低档，档内新版本优先）→ `claude`、`agy`/`gemini` | `claude`、`agy`/`gemini`、`codex` |
 | 兜底（以上均不可用） | `glm` 优先 → `kimi` → `deepseek` | `kimi`、`glm` 优先 → `deepseek` |
 
 具体模型名一律取自本次盘点的冒烟通过结果（`discover_models.py --smoke` 的 `PASS (...)` 列），本文命令中的 `<…模型>` 均为占位符。
@@ -63,7 +63,11 @@ Leader 就是当前会话本身，不另选模型；下表只用于分配被调�
 3. **刚性分配规则**：
    - **三家优先、他家尽量不用**：只要 `Claude`、`Codex`、`Gemini`（含 `agy` 承载的 Gemini/Claude）三家可用，**全层级（含三级员工）尽量只在这三家内部调配**；`deepseek`、`kimi`、`glm` 等其他厂家常规情况下**尽量不使用**，仅在三家均不可用（兜底档）或三家额度耗尽、实在无法覆盖并发时才按顺位补位。
    - 兜底档里 `deepseek` 排最后。
-   - `codex` 账号不支持 `sol` 时自动退回 `codex` 当前可用最强模型并在团队名单注明。
+   - **`codex` 按难度自动选型**：Leader 在功能表里给每项任务标 `难度`，启动时传 `--model auto --difficulty <easy|normal|hard>`，由 `run_member.py` 从 `~/.codex/models_cache.json` 自动挑选（档内版本号最新者优先，如 `gpt-6.3-astra`），JSON 回报实际模型与 `fallback_models`：
+     - `normal`（默认，尽量用 `sol`）：常规小功能开发、常规只读审查、需求分析与开源调研。
+     - `hard`（`astra`）：公共接口/架构/并发/安全/数据迁移类改动，阶段二方案交叉评审定稿，疑难排查专家，以及同一小功能返工已达 2 轮仍未通过时升档。
+     - `easy`（`terra` 等低档）：三级员工执行、仅文档/文案/格式改动、日志整理等简单判断。
+     - 本档无可用模型时自动顺延（普通 → 困难 → 简单；简单 → 普通 → 困难；困难 → 普通 → 简单）；自动选中的模型启动报错时，改用 `fallback_models` 下一个显式 `--model` 重跑并在团队名单注明。`--resume` 返工必须显式传首次回报的模型名（脚本拒绝 `auto` + `--resume`）。
    - 原生 `gemini` CLI 尚未实测且未内置进 `run_member.py`（Google Gemini 模型推荐通过 `agy` 调用；使用原生 `gemini` CLI 时按 [cli-guides.md](references/cli-guides.md) 先手动 `--help` 验证）；`kimi`/`glm` 仅在兜底需要时通过 `run_member.py --provider compat` 接官方 Anthropic 兼容接口。
    - **三级员工**同样优先选三家里消耗最低的模型（如 `claude` 的 `haiku` 别名，或 `agy`/`codex` 盘点结果中名称带 `low`/`flash`/`mini` 的低档模型）；仅三家均不可用时才用兜底厂家的低消耗模型。
    - **异模型配对**：开发者与测试审核员必须尽量不用同一模型（常规档在 `Codex` / `Claude` / `Gemini` 三家间交叉配对，例如 Codex 开发 + Gemini/Claude 审查，或 Claude 开发 + Codex/Gemini 审查）；每个新小功能以**全新上下文**启动测试审核员。
@@ -87,7 +91,7 @@ Leader 就是当前会话本身，不另选模型；下表只用于分配被调�
   "<SKILL_DIR>/scripts/worktree.sh" add <大功能简称> group-a T1
 
   # 3) 启动开发者 / 真实执行测试 / 只读审查 / 返工恢复（常规优先在 Claude / Codex / Gemini(agy) 三家内配对）
-  python3 "<SKILL_DIR>/scripts/run_member.py" --provider codex --role dev --model "<盘点通过的codex模型>" \
+  python3 "<SKILL_DIR>/scripts/run_member.py" --provider codex --role dev --model auto --difficulty normal \
     --cwd "<group-a路径>" --prompt-file "<提示词>" --log-dir "../.dev-org-logs/<大功能>" --name dev_a
   python3 "<SKILL_DIR>/scripts/run_tests.py" --cwd "<worktree路径>" \
     --cmd "python3 -m unittest" --version-cmd "python3 --version" \
@@ -113,7 +117,7 @@ Leader 就是当前会话本身，不另选模型；下表只用于分配被调�
 
 ## 阶段零：盘点与准备
 1. 检查仓库 `git status --porcelain`，工作区有未提交改动先问用户（绝不擅自 stash/丢弃）；阅读代码结构、技术栈、现有治理规则、可复用基建与测试命令。
-2. 运行 `<SKILL_DIR>/scripts/discover_models.py --smoke` 完成模型实测盘点；判定流程规模（轻量/标准）并告知用户；标准模式选定至少 2 个不同模型作为阶段一/二评审员（可由一级员工兼任）。
+2. 运行 `<SKILL_DIR>/scripts/discover_models.py --smoke` 完成模型实测盘点（`codex` 会按 `easy`/`normal`/`hard` 三档分别冒烟，记下各档通过的模型）；判定流程规模（轻量/标准）并告知用户；标准模式选定至少 2 个不同模型作为阶段一/二评审员（可由一级员工兼任）。
 
 ## 阶段一：需求分析（轻量模式按 <流程规模> 裁剪）
 3. **双模型独立只读分析**：用 `run_member.py --role readonly` 让至少 2 名不同模型的评审员独立阅读仓库并输出理解、疑问、边界与风险（涉及重构/新架构可引入 [roles.md](references/roles.md) 领域架构师）；前后对比 `git status --porcelain` 确认无文件改动。
@@ -123,7 +127,7 @@ Leader 就是当前会话本身，不另选模型；下表只用于分配被调�
 ## 阶段二：开源调研、方案定稿与功能表（轻量模式只做第 8 步）
 6. **开源市场调研**：安排评审员分头只读调研 2–4 个候选项目（链接、许可证、活跃度、匹配与改动点、防边界设计；无法联网查证标“未验证”；闭源商用排除 `GPL`/`AGPL` 代码）。
 7. **方案交叉评审与定稿**：至少 2 名不同模型的评审员独立提方案并互相评审；你汇总定稿并记下取舍理由（涉及业务取舍或范围变更交用户拍板）。
-8. **功能表与开工确认**：拆成数小时内可自包含完成的小功能，连同整体串/并行流程、零重叠文件所有权图、完整团队名单、Git/worktree 模式及权限放行清单，**交用户确认后**执行 `<SKILL_DIR>/scripts/worktree.sh init <大功能简称>` 正式开工。
+8. **功能表与开工确认**：拆成数小时内可自包含完成的小功能并逐项标注难度（`easy`/`normal`/`hard`，决定 `codex` 自动选型），连同整体串/并行流程、零重叠文件所有权图、完整团队名单、Git/worktree 模式及权限放行清单，**交用户确认后**执行 `<SKILL_DIR>/scripts/worktree.sh init <大功能简称>` 正式开工。
 
 ## 阶段三：开发循环（每个小功能）
 9. **派发与建分支**：按依赖图通过 `worktree.sh add` / `next` 为小组建分支并派发自包含启动提示词（见 [templates.md](references/templates.md)）。

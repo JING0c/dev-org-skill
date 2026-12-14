@@ -238,6 +238,29 @@ class TestRunMemberMain(TmpCase):
         self.assertIsNone(out["exit_code"])
         self.assertTrue(any("run_tests.py" in e for e in out["errors"]))
 
+    def test_codex_auto_model_resolves_by_difficulty(self):
+        pool = ("OpenAI", "gpt-6.2-sol", ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"])
+        for difficulty, expected in (("hard", "gpt-6.3-astra"), ("easy", "gpt-6.1-terra"), ("", "gpt-6.2-sol")):
+            extra = ("--difficulty", difficulty) if difficulty else ()
+            with mock.patch.object(rm, "read_codex_config_and_models", return_value=pool), \
+                    mock.patch.object(rm, "find_codex_bin", return_value=None):
+                rc, out = self._main("--provider", "codex", "--role", "readonly", "--model", "auto",
+                                     *extra, *self._common())
+            self.assertEqual(rc, 1)
+            self.assertEqual(out["model"], expected, difficulty)
+            self.assertIn("codex binary not found", out["errors"])
+
+    def test_auto_model_argument_guards(self):
+        cases = [
+            ("--provider", "claude", "--role", "readonly", "--model", "auto"),
+            ("--provider", "codex", "--role", "readonly", "--model", "gpt-6.2-sol", "--difficulty", "hard"),
+            ("--provider", "codex", "--role", "dev", "--model", "auto", "--resume", "abc"),
+        ]
+        for argv in cases:
+            rc, out = self._main(*argv, *self._common())
+            self.assertEqual(rc, 1, argv)
+            self.assertIsNone(out["exit_code"])
+
     def test_readonly_allow_cmd_rejected(self):
         rc, out = self._main("--provider", "claude", "--role", "readonly", "--model", "m",
                              "--allow-cmd", "ls", *self._common())
@@ -345,9 +368,52 @@ class TestDiscover(unittest.TestCase):
         for bad in ("NOT OK", "OK, done", ""):
             self.assertFalse(dm._is_exact_ok(bad), bad)
 
-    def test_codex_candidates_numeric_version_sort(self):
-        got = dm._codex_smoke_candidates({"configured_model": "", "models": ["gpt-6.2-sol", "gpt-6.10-sol", "gpt-5.9"]})
-        self.assertEqual(got[:2], ["gpt-6.10-sol", "gpt-6.2-sol"])
+    CODEX_POOL = [
+        "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol",
+        "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-5.9",
+    ]
+
+    def test_codex_tier_classification(self):
+        self.assertEqual(dm.codex_model_tier("gpt-6.3-astra"), "hard")
+        self.assertEqual(dm.codex_model_tier("gpt-6.2-sol"), "normal")
+        self.assertEqual(dm.codex_model_tier("gpt-6.1-terra"), "easy")
+        self.assertEqual(dm.codex_model_tier("gpt-7-mini"), "easy")
+        self.assertEqual(dm.codex_model_tier("gpt-5.9"), "other")
+        self.assertEqual(dm.codex_model_tier("gpt-6-solar"), "other")  # 按分段匹配，不误判子串
+
+    def test_codex_tier_candidates_by_difficulty(self):
+        self.assertEqual(dm.codex_tier_candidates(self.CODEX_POOL, "hard")[:3],
+                         ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"])
+        self.assertEqual(dm.codex_tier_candidates(self.CODEX_POOL, "normal")[:2], ["gpt-6.2-sol", "gpt-6.1-sol"])
+        self.assertEqual(dm.codex_tier_candidates(self.CODEX_POOL, "easy")[:2], ["gpt-6.1-terra", "gpt-5.6-terra"])
+        # 未识别系列垫底
+        self.assertEqual(dm.codex_tier_candidates(self.CODEX_POOL, "normal")[-1], "gpt-5.9")
+
+    def test_codex_tier_numeric_version_sort(self):
+        got = dm.codex_tier_candidates(["gpt-6.2-sol", "gpt-6.10-sol"], "normal")
+        self.assertEqual(got, ["gpt-6.10-sol", "gpt-6.2-sol"])
+
+    def test_codex_tier_fallback_when_tier_empty(self):
+        only_sol_astra = ["gpt-6.2-sol", "gpt-6.3-astra"]
+        self.assertEqual(dm.codex_tier_candidates(only_sol_astra, "easy"), ["gpt-6.2-sol", "gpt-6.3-astra"])
+        self.assertEqual(dm.codex_tier_candidates(["gpt-6.1-terra", "gpt-6.3-astra"], "normal"),
+                         ["gpt-6.3-astra", "gpt-6.1-terra"])
+        with self.assertRaises(ValueError):
+            dm.codex_tier_candidates(only_sol_astra, "extreme")
+
+    def test_smoke_codex_tiers_records_each_tier_and_dedups(self):
+        calls = []
+
+        def fake_smoke(prov, model):
+            calls.append(model)
+            return ("", "not supported") if model == "gpt-6.3-astra" else (model, "")
+
+        item = {"configured_model": "", "models": self.CODEX_POOL, "ready": True}
+        dm._smoke_codex_tiers(item, fake_smoke)
+        self.assertEqual(item["tier_models"],
+                         {"hard": "gpt-6.2-astra", "normal": "gpt-6.2-sol", "easy": "gpt-6.1-terra"})
+        self.assertEqual(len(calls), len(set(calls)))
+        self.assertTrue(item["smoke"].startswith("PASS (easy=gpt-6.1-terra"))
 
     def test_agy_candidates_prefer_low_tier_not_gemini_substring(self):
         got = dm._agy_smoke_candidates({"models": ["gemini-4-neon-high", "gemini-4-neon-low", "x-flash"]})

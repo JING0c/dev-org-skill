@@ -31,7 +31,14 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-from discover_models import find_agy_bin, find_claude_bin, find_codex_bin
+from discover_models import (
+    CODEX_DIFFICULTIES,
+    codex_tier_candidates,
+    find_agy_bin,
+    find_claude_bin,
+    find_codex_bin,
+    read_codex_config_and_models,
+)
 
 
 DEFAULT_TIMEOUTS = {"readonly": 300, "tester": 600, "dev": 1800}
@@ -695,7 +702,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="统一执行多模型非交互成员并自动核对日志")
     parser.add_argument("--provider", required=True, choices=("claude", "agy", "codex", "deepseek", "compat"))
     parser.add_argument("--role", required=True, choices=("readonly", "dev", "tester"))
-    parser.add_argument("--model", required=True, help="显式指定模型名")
+    parser.add_argument(
+        "--model",
+        required=True,
+        help="显式指定模型名；codex 可传 auto，按 --difficulty 自动选型（普通 sol / 困难 astra / 简单 terra 等低档）",
+    )
+    parser.add_argument(
+        "--difficulty",
+        default="",
+        choices=("",) + CODEX_DIFFICULTIES,
+        help="仅搭配 --provider codex --model auto：easy / normal / hard（默认 normal）",
+    )
     parser.add_argument("--cwd", required=True, help="成员工作目录（小组 worktree 或仓库根目录）")
     parser.add_argument("--prompt-file", required=True, help="启动/返工提示词文件路径")
     parser.add_argument("--log-dir", required=True, help="日志保存目录（建议放在仓库外避免污染 git status）")
@@ -737,6 +754,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.timeout == 0:
         args.timeout = DEFAULT_TIMEOUTS[args.role]
 
+    auto_model = args.model == "auto"
+    if auto_model and args.provider != "codex":
+        arg_errors.append("--model auto is only supported with --provider codex")
+    if args.difficulty and not auto_model:
+        arg_errors.append("--difficulty is only valid with --model auto")
+    if auto_model and args.resume:
+        arg_errors.append("--model auto cannot be used with --resume; pass the model reported by the first run")
     if args.agent and args.provider != "agy":
         arg_errors.append("--agent is only supported with --provider agy")
     if args.add_dir and args.provider not in ("codex", "agy"):
@@ -765,6 +789,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             arg_errors.append("--out-file must not point to --prompt-file")
     if arg_errors:
         return fail_json(args.provider, args.role, args.model, arg_errors)
+
+    model_candidates: List[str] = []
+    if auto_model:
+        args.difficulty = args.difficulty or "normal"
+        _, configured_model, cached_models = read_codex_config_and_models()
+        model_candidates = codex_tier_candidates([configured_model] + cached_models, args.difficulty)
+        if not model_candidates:
+            return fail_json(
+                args.provider, args.role, args.model, ["--model auto: no codex models found in ~/.codex/models_cache.json"]
+            )
+        args.model = model_candidates[0]
 
     prompt = Path(args.prompt_file).read_text(encoding="utf-8")
     log_dir = Path(args.log_dir)
@@ -886,6 +921,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "role": args.role,
         "model": parsed.get("actual_model") or args.model,
         "model_verified": bool(parsed.get("actual_model")),
+        "difficulty": args.difficulty or None,
+        "fallback_models": model_candidates[1:4],
         "session_id": parsed.get("session_id", ""),
         "exit_code": rc,
         "log_path": str(log_path),
